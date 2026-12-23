@@ -1,10 +1,11 @@
 #!/usr/bin/env bash
 # Upgrade an existing Arcane 2.x edge agent, keeping its token and data.
 # Usage: curl -fsSL URL | bash -s -- [container-name] [-y]
-# Env: IMAGE, BRIDGE_IMAGE, BACKUP_DIR, DATA_HOST_DIR_OVERRIDE (see README).
+# Env: IMAGE, BRIDGE_IMAGE, BACKUP_DIR, DATA_HOST_DIR_OVERRIDE, BACKUP_TIMEOUT,
+#      BACKUP_ON_TIMEOUT (see README).
 
 say() { printf '\n==> %s\n' "$*"; }
-die() { printf '\nERROR: %s\n' "$*" >&2; exit 1; }
+die() { FAILED_DKR=; FAILED_CMD="$*"; FAILED_LINE=${BASH_LINENO[0]}; printf '\nERROR: %s\n' "$*" >&2; exit 1; }
 # Even a Docker client supplied by snap must never read the piped script.
 dkr() { local r=0; "$DOCKER" "$@" </dev/null || r=$?; [ "$r" -eq 0 ] || FAILED_DKR="docker ${1:-} ${2:-} (called from line ${BASH_LINENO[0]})"; return "$r"; }
 
@@ -63,6 +64,12 @@ recover() {
       exit "$rc"
     fi
   fi
+  if [ "$RENAMED" != yes ] && ! same_container; then
+    # Not ours any more: another run (or a person) replaced it. Touch nothing.
+    printf 'This run did not rename or remove anything. %s is no longer the container it inspected,\nso it is left as it is. Check: docker ps -a --filter name=%s\n' "$C" "$C" >&2
+    printf 'When no other upgrade is running, run this script again: it resumes from %s-old if it exists.\n' "$C" >&2
+    exit "$rc"
+  fi
   if [ "$WAS_RUNNING" = true ]; then
     if dkr start "$C" >/dev/null; then
       printf 'Original container restored as %s; restart requested.\n' "$C" >&2
@@ -70,12 +77,61 @@ recover() {
       printf 'Could not restart %s; Docker reported the error above.\n' "$C" >&2
     fi
   else
-    printf 'Original container restored as %s (it was stopped before the upgrade).\n' "$C" >&2
+    printf 'Original container kept as %s, left stopped (it was stopped before the upgrade).\n' "$C" >&2
   fi
   if [ "$DATA_TOUCHED" = yes ]; then
     printf 'The database may have migrated. If the old agent cannot run, stop it and restore data from %s before starting it.\n' "$BACKUP_SET" >&2
   fi
   exit "$rc"
+}
+
+# Run a backup step with a time limit. Returns the command's status; 124 means timed out.
+# timeout signals the command's whole process group (also helpers of a snap/wrapper docker);
+# -k then kills what ignored SIGTERM. Ctrl-C during a backup takes effect when it ends.
+limited() {
+  if [ "$TIMEOUT_MODE" = group ]; then
+    timeout -k 10 "$BACKUP_TIMEOUT" "$@"
+  elif [ "$TIMEOUT_MODE" = plain ]; then
+    timeout "$BACKUP_TIMEOUT" "$@"
+  else
+    "$@"
+  fi
+}
+
+# Called when a backup step timed out or failed. Returns 0 to continue without this
+# backup; exits (and the EXIT trap restarts the original container) to abort.
+backup_problem() {
+  local dst=$1 what=$2 ans=
+  printf '
+WARNING: %s of %s.
+' "$what" "$dst" >&2
+  if [ "$dst" = "$DATA_DIR" ]; then
+    printf 'This is the agent database folder. Without this backup you cannot roll back if v3 migrates it.
+' >&2
+  fi
+  case "${BACKUP_ON_TIMEOUT:-ask}" in
+    continue) printf 'BACKUP_ON_TIMEOUT=continue: continuing without this backup.
+' >&2; return 0 ;;
+    abort) die "backup of $dst not completed (BACKUP_ON_TIMEOUT=abort)" ;;
+    ask) ;;
+    *) die 'BACKUP_ON_TIMEOUT must be ask, continue or abort' ;;
+  esac
+  if [ "$YES" = yes ] || ! { exec 3</dev/tty; } 2>/dev/null; then
+    die "backup of $dst not completed; to continue regardless rerun with BACKUP_ON_TIMEOUT=continue, or raise BACKUP_TIMEOUT"
+  fi
+  read -r -p "Continue the upgrade WITHOUT this backup? [y/N] (N restores the original container) " ans <&3 || true
+  exec 3<&-
+  case "$ans" in
+    y|Y|yes|YES) printf 'Continuing without a backup of %s.
+' "$dst" >&2; return 0 ;;
+    *) die "backup of $dst not completed; aborted on request" ;;
+  esac
+}
+
+same_container() {
+  local id
+  id=$(dkr inspect "$C" --format '{{.Id}}' 2>/dev/null) || return 1
+  [ "$id" = "$ORIG_ID" ]
 }
 
 healthy() {
@@ -117,12 +173,18 @@ main() {
   IMAGE=${IMAGE:-ghcr.io/getarcaneapp/agent:v3}
   BRIDGE_IMAGE=${BRIDGE_IMAGE:-ghcr.io/getarcaneapp/agent:v2.17.3}
   BACKUP_DIR=${BACKUP_DIR:-${HOME:-/root}}
+  BACKUP_TIMEOUT=${BACKUP_TIMEOUT:-120}
+  [[ $BACKUP_TIMEOUT =~ ^[1-9][0-9]*$ ]] || die 'BACKUP_TIMEOUT must be a whole number of seconds (>0)'
+  case "${BACKUP_ON_TIMEOUT:-ask}" in ask|continue|abort) ;; *) die 'BACKUP_ON_TIMEOUT must be ask, continue or abort' ;; esac
+  if ! command -v timeout >/dev/null 2>&1; then TIMEOUT_MODE=none
+  elif timeout -k 1 5 true </dev/null >/dev/null 2>&1; then TIMEOUT_MODE=group
+  else TIMEOUT_MODE=plain; fi
   C=; YES=no; RECOVER=no; RENAMED=no; DATA_TOUCHED=no
   for a in "$@"; do
     case "$a" in
       -y|--yes) YES=yes ;;
       -h|--help)
-        printf 'Usage: ... | bash -s -- [NAME] [-y]\nEnv: IMAGE, BRIDGE_IMAGE, BACKUP_DIR, DATA_HOST_DIR_OVERRIDE\n'
+        printf 'Usage: ... | bash -s -- [NAME] [-y]\nEnv: IMAGE, BRIDGE_IMAGE, BACKUP_DIR, DATA_HOST_DIR_OVERRIDE,\n     BACKUP_TIMEOUT (seconds per backup, default 120), BACKUP_ON_TIMEOUT (ask|continue|abort)\n'
         return 0 ;;
       -*) die "unknown option: $a" ;;
       *) [ -z "$C" ] || die 'pass only one container NAME'; C=$a ;;
@@ -159,6 +221,16 @@ main() {
   fi
   # Accept only names, not IDs/options: all later operations refer to this name.
   [[ $C =~ ^[a-zA-Z0-9][a-zA-Z0-9_.-]*$ ]] || die 'invalid container NAME'
+  # One run per container: a second run started while the first one is still busy
+  # (for example a slow backup) would rename and recreate the same containers.
+  LOCK_FILE=/run/lock/arcane-agent-upgrade.$C.lock
+  [ -d /run/lock ] && [ -w /run/lock ] || LOCK_FILE=${TMPDIR:-/tmp}/arcane-agent-upgrade.$C.lock
+  if command -v flock >/dev/null 2>&1; then
+    exec 9>>"$LOCK_FILE" || die "cannot open lock file $LOCK_FILE"
+    flock -n 9 || die "another upgrade of $C is still running on this host (lock $LOCK_FILE). Wait for it to finish, or stop it, then run this again"
+  else
+    printf 'Note: no flock command; make sure no other upgrade of %s runs at the same time.\n' "$C" >&2
+  fi
   if dkr inspect "$C-old" >/dev/null 2>&1; then
     if dkr inspect "$C" >/dev/null 2>&1 && healthy "$C"; then
       say "$C is running and healthy; $C-old is the previous agent. Nothing changed. Remove it when Arcane shows the host Online: docker rm $C-old"
@@ -170,6 +242,7 @@ main() {
   fi
   C=$(dkr inspect "$C" --format '{{.Name}}') || die "container $C not found"
   C=${C#/}
+  ORIG_ID=$(dkr inspect "$C" --format '{{.Id}}')
   cur_image=$(dkr inspect "$C" --format '{{.Config.Image}}')
   image_id=$(dkr inspect "$C" --format '{{.Image}}')
   # Inspect the immutable image ID: :latest and docker ps may no longer name this image.
@@ -320,25 +393,47 @@ main() {
   trap 'exit 130' INT
   trap 'exit 143' TERM
   RECOVER=yes
+  same_container || die "$C changed since it was inspected (another upgrade running?); nothing was stopped"
   say "Stopping $C"
   if ! serr=$(dkr stop "$C" 2>&1 >/dev/null); then
     [ "$(dkr inspect "$C" --format '{{.State.Running}}')" = false ] || die "docker stop $C failed: $serr"
     printf 'docker stop reported an error but %s is stopped: %s\n' "$C" "$serr" >&2
   fi
-  n=0
+  n=0; SKIPPED=()
   for dst in "${MOUNT_DSTS[@]}"; do
     n=$((n+1))
     f="$BACKUP_SET/$n.tar.gz"
     printf '%s\n' "$dst" > "$BACKUP_SET/$n.path"
+    [ "$TIMEOUT_MODE" != none ] || printf "No 'timeout' command: backup of %s runs without a time limit.\n" "$dst" >&2
     # gzip alone produces a nonempty file even on empty input: validate the tar too.
-    dkr cp "$C:$dst" - | gzip > "$f" || die "backup of $dst failed"
-    tar -tzf "$f" >/dev/null || die "backup of $dst is not a valid tar archive"
+    brc=0; limited "$DOCKER" cp "$C:$dst" - </dev/null | gzip > "$f" || brc=$?
+    if [ "$brc" -eq 0 ]; then
+      limited tar -tzf "$f" >/dev/null || brc=$?
+      [ "$brc" -eq 0 ] || brc=$((brc == 124 || brc == 137 ? 124 : 2))
+    fi
+    if [ "$brc" -ne 0 ]; then
+      rm -f "$f"; printf 'backup of %s did not complete\n' "$dst" > "$BACKUP_SET/$n.skipped"
+      if [ "$brc" -eq 124 ] || [ "$brc" -eq 137 ]; then
+        backup_problem "$dst" "backup timed out after ${BACKUP_TIMEOUT}s"
+      elif [ "$brc" -eq 2 ]; then
+        backup_problem "$dst" "backup is not a valid tar archive"
+      else
+        backup_problem "$dst" "backup failed (exit $brc)"
+      fi
+      SKIPPED+=("$dst")
+      continue
+    fi
     printf 'Backup of %s: %s\n' "$dst" "$f"
   done
   if [ -n "$DATA_HOST_DIR" ]; then
     mkdir -p "$DATA_HOST_DIR"
     dkr cp "$C:$DATA_DIR/." "$DATA_HOST_DIR/" || die "copying $DATA_DIR to $DATA_HOST_DIR failed"
     printf 'Agent data copied to %s\n' "$DATA_HOST_DIR"
+  fi
+  # Re-check right before the rename: the backups can take minutes.
+  same_container || die "$C is no longer the container this run inspected (another upgrade running?); not renaming it"
+  if dkr inspect "$C-old" >/dev/null 2>&1; then
+    die "$C-old appeared during this run (another upgrade running?); not renaming $C"
   fi
   dkr rename "$C" "$C-old"
   RENAMED=yes
@@ -361,6 +456,9 @@ main() {
   say "Done: $C runs $IMAGE. Last log lines:"
   dkr logs --tail 15 "$C" 2>&1 || true
   printf '\nCheck that the host shows Online in Arcane (Agents). Then remove the old container: docker rm %q\n' "$C-old"
+  if [ "${#SKIPPED[@]}" -gt 0 ]; then
+    printf 'NOTE: no backup was made of: %s (skipped after timeout/failure).\n' "${SKIPPED[*]}"
+  fi
   rollback_hint
 }
 

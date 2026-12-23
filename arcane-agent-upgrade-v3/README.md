@@ -85,7 +85,8 @@ separately with `pg_dump`. If anything fails after the manager was stopped, the 
 - `-y`: skip the confirmation prompt.
 - Environment: `IMAGE` (default `ghcr.io/getarcaneapp/agent:v3`), `BRIDGE_IMAGE`
   (default `ghcr.io/getarcaneapp/agent:v2.17.3`), `BACKUP_DIR` (default `$HOME`),
-  `DATA_HOST_DIR_OVERRIDE`.
+  `DATA_HOST_DIR_OVERRIDE`, `BACKUP_TIMEOUT` (seconds per backup archive, default `120`),
+  `BACKUP_ON_TIMEOUT` (`ask` (default), `continue` or `abort`).
 
 What it does:
 
@@ -114,11 +115,22 @@ What it does:
 4. Shows the new `docker run` command (secrets masked) and asks for confirmation.
 5. Pulls v3, stops the old container, backs up its data with `docker cp` to
    `BACKUP_DIR/NAME.<time>.XXXXXX/`, and renames the old container to `NAME-old` (kept, not deleted).
+   Each archive gets at most `BACKUP_TIMEOUT` seconds (default 120). If one takes longer (a big
+   bind mount, a slow disk) or fails, the script asks: **continue without that backup**, or stop and
+   restart the original container. With `-y` or without a terminal it stops, unless
+   `BACKUP_ON_TIMEOUT=continue` is set. A skipped archive leaves `N.skipped` next to `N.path`, and the
+   final summary names it. Skipping `/app/data` means you cannot roll back a migrated database.
 6. Starts v3 and watches it for 45 s. It counts as up only with no restarts and no fatal log lines.
    If v3 refuses the agent database (`upgrade to Arcane v2.17.1 first`), it runs v2.17.3 once on
    the same data, then starts v3 again.
 7. If v3 does not come up, the script prints the reason from the log (for example
    `replace X with Y`) and the failing command, and starts the original container again.
+
+Only one run per container at a time: a second run while the first is still busy (for example
+in a slow backup) stops at once with `another upgrade of NAME is still running` (a lock in
+`/run/lock`). Before stopping and before renaming, the script also checks that `NAME` is still the
+container it inspected, and that `NAME-old` did not appear meanwhile; if either changed, it stops
+and touches nothing.
 
 Running it again is safe. If the new agent is healthy, it changes nothing. If an earlier run left a
 failed v3 container next to `NAME-old`, it removes the failed one and retries with the settings of
